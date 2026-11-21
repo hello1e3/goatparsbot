@@ -51,6 +51,8 @@ db.nextId ??= 1;
 db.orders ??= {};
 db.buyers ??= {};
 db.users ??= {};
+db.withdrawals ??= {};
+db.nextWithdrawalId ??= 1;
 db.supportMap ??= {};
 db.pendingDelivery ??= []; // оплатили, когда установщик ещё не был загружен
 db.pendingPlatforms ??= {};
@@ -73,6 +75,14 @@ db.settings = {
 if (!db.adminId && env.ADMIN_ID) db.adminId = Number(env.ADMIN_ID);
 if (!db.fileId && env.FILE_ID) db.fileId = env.FILE_ID;
 migrateFiles(db, env);
+for (const user of Object.values(db.users)) {
+  user.balance ??= 0;
+  user.earned ??= 0;
+  user.withdrawn ??= 0;
+  user.withdrawalPending ??= 0;
+  user.refCount ??= 0;
+  user.refBy ??= null;
+}
 
 function save() {
   // запись через временный файл: при сбое база не повредится
@@ -175,7 +185,13 @@ async function quote(userId) {
 function userRec(u) {
   let r = db.users[u.id];
   const isNew = !r;
-  if (!r) r = db.users[u.id] = { id: u.id, balance: 0, earned: 0, refCount: 0, refBy: null, joinedAt: new Date().toISOString() };
+  if (!r) r = db.users[u.id] = { id: u.id, balance: 0, earned: 0, withdrawn: 0, withdrawalPending: 0, refCount: 0, refBy: null, joinedAt: new Date().toISOString() };
+  r.balance ??= 0;
+  r.earned ??= 0;
+  r.withdrawn ??= 0;
+  r.withdrawalPending ??= 0;
+  r.refCount ??= 0;
+  r.refBy ??= null;
   r.name = [u.first_name, u.last_name].filter(Boolean).join(' ');
   r.username = u.username ?? null;
   return { r, isNew };
@@ -210,6 +226,8 @@ async function deliver(order) {
     refBonus = Math.floor((order.rub * S.refPercent) / 100);
     ref.balance += refBonus;
     ref.earned += refBonus;
+    order.referrerId = ref.id;
+    order.refBonus = refBonus;
   }
   save();
   log('Оплачен заказ', order.id, order.method, order.amount, order.currency, order.user);
@@ -313,15 +331,17 @@ async function profile(chatId, msgId, u) {
     '👤 <b>Личный кабинет</b>',
     '',
     bought ? `✅ ${esc(PRODUCT)} куплен (заказ №${bought})` : `🛒 ${esc(PRODUCT)} ещё не куплен`,
-    `💰 Бонусный баланс: <b>${rub(r.balance)}</b>${r.balance && !bought ? ' — спишется при покупке' : ''}`,
-    `👥 Приглашено друзей: ${r.refCount} · заработано: ${rub(r.earned)}`,
+    `💰 Доступно: <b>${rub(r.balance)}</b>${r.balance ? (bought ? ' — можно вывести' : ' — можно оплатить покупку или вывести') : ''}`,
+    r.withdrawalPending ? `⏳ В заявках на вывод: <b>${rub(r.withdrawalPending)}</b>` : null,
+    `👥 Приглашено друзей: ${r.refCount} · заработано: ${rub(r.earned)} · выплачено: ${rub(r.withdrawn)}`,
     '',
     `🔗 Ваша ссылка:\n<code>${refLink(u.id)}</code>`,
-    `Друг покупает по ней — вы получаете <b>${S.refPercent}%</b> от суммы на бонусный баланс.`,
-  ].join('\n');
+    `Друг переходит по ней и что-то покупает — вы получаете <b>${S.refPercent}%</b> от реально оплаченной суммы.`,
+  ].filter(Boolean).join('\n');
   const share = `https://t.me/share/url?url=${encodeURIComponent(refLink(u.id))}&text=${encodeURIComponent(`${PRODUCT} — находит клиентов без сайта и собирает им демо-сайт`)}`;
   return show(chatId, msgId, text, [
     [bought ? btn('⬇ Скачать', 'download') : btn('🛒 Купить', 'pay')],
+    [btn('💸 Вывести средства', 'withdraw')],
     [{ text: '📤 Поделиться ссылкой', url: share }],
     [btn('❓ Помощь', 'help'), btn('← Назад', 'home')],
   ]);
@@ -334,8 +354,8 @@ async function invite(chatId, msgId, u) {
   return show(chatId, msgId, [
     '🎁 <b>Приглашайте друзей — платите меньше</b>',
     '',
-    `Когда друг покупает ${esc(PRODUCT)} по вашей ссылке, вам начисляется <b>${S.refPercent}%</b> от суммы его покупки.`,
-    'Бонусами можно оплатить часть своей покупки — или всю целиком.',
+    `Когда друг покупает ${esc(PRODUCT)} по вашей ссылке, вам начисляется <b>${S.refPercent}%</b> от реально оплаченной суммы. За простой переход или регистрацию начисления нет.`,
+    'Заработанное можно потратить на покупку или запросить вывод через поддержку.',
     '',
     `Ваша ссылка:\n<code>${refLink(u.id)}</code>`,
   ].join('\n'), [[{ text: '📤 Отправить другу', url: share }], [btn('👤 Личный кабинет', 'profile'), btn('← Назад', 'home')]]);
@@ -433,6 +453,99 @@ async function forwardSupport(msg) {
   return send(msg.chat.id, '✉ Сообщение передано продавцу — ответ придёт сюда.');
 }
 
+// ---------------------------------------------------------------- вывод реферальных средств
+
+function pendingWithdrawal(userId) {
+  return Object.values(db.withdrawals).find((w) => w.userId === userId && w.status === 'pending');
+}
+
+async function withdrawScreen(chatId, msgId, u) {
+  const { r } = userRec(u);
+  const pending = pendingWithdrawal(u.id);
+  if (pending) {
+    return show(chatId, msgId,
+      `⏳ Заявка №${pending.id} на <b>${rub(pending.amount)}</b> уже передана продавцу. После перевода здесь придёт уведомление.`,
+      [[btn('❓ Написать в поддержку', 'help')], [btn('← Личный кабинет', 'profile')]]);
+  }
+  if (r.balance < 1) {
+    return show(chatId, msgId,
+      `💸 <b>Вывод средств</b>\n\nСейчас доступно: <b>${rub(r.balance)}</b>. Баланс появится, когда приглашённый вами пользователь оплатит покупку.`,
+      [[btn('🎁 Пригласить друга', 'invite')], [btn('← Личный кабинет', 'profile')]]);
+  }
+  waiting.set(chatId, { kind: 'withdraw' });
+  return show(chatId, msgId, [
+    '💸 <b>Заявка на вывод</b>',
+    '',
+    `Доступно: <b>${rub(r.balance)}</b>.`,
+    'Пришлите одним текстовым сообщением:',
+    '1) сумму вывода в первой строке;',
+    '2) способ и реквизиты для перевода ниже.',
+    '',
+    'Пример:\n<code>500\nСБП +7 900 000-00-00, Банк</code>',
+    '',
+    'Сумма будет зарезервирована до решения продавца.',
+  ].join('\n'), [[btn('Отмена', 'profile')]]);
+}
+
+async function forwardWithdrawal(msg) {
+  const { r } = userRec(msg.from);
+  const text = (msg.text ?? '').trim();
+  const firstLine = text.split(/\r?\n/, 1)[0].replace(/\s/g, '').replace(',', '.');
+  const amount = Math.floor(Number(firstLine));
+  if (!text || !(amount >= 1)) {
+    return send(msg.chat.id, '⚠ В первой строке укажите сумму цифрами, а ниже — реквизиты. Например:\n<code>500\nСБП +7 900 000-00-00</code>');
+  }
+  if (pendingWithdrawal(msg.from.id)) {
+    waiting.delete(msg.chat.id);
+    return send(msg.chat.id, 'У вас уже есть заявка на вывод. Дождитесь решения продавца.', [[btn('👤 Личный кабинет', 'profile')]]);
+  }
+  if (amount > r.balance) {
+    return send(msg.chat.id, `⚠ Доступно только <b>${rub(r.balance)}</b>. Пришлите сумму не больше доступного баланса.`);
+  }
+  if (!db.adminId) return send(msg.chat.id, 'Поддержка временно недоступна, попробуйте позже.');
+
+  const id = String(db.nextWithdrawalId++);
+  const request = db.withdrawals[id] = {
+    id, userId: msg.from.id, amount, status: 'pending', createdAt: new Date().toISOString(),
+  };
+  r.balance -= amount;
+  r.withdrawalPending += amount;
+  waiting.delete(msg.chat.id);
+  save();
+
+  const head = await send(db.adminId, [
+    `💸 <b>Заявка на вывод №${id}</b>`,
+    `Пользователь: ${who(msg.from)}`,
+    `Сумма: <b>${rub(amount)}</b>`,
+    'Реквизиты — в сообщении ниже. После ручного перевода нажмите «Выплачено».',
+  ].join('\n'));
+  const copy = await api('copyMessage', { chat_id: db.adminId, from_chat_id: msg.chat.id, message_id: msg.message_id });
+  const actions = await send(db.adminId, `Заявка №${id}: подтвердите результат.`,
+    [[btn('✅ Выплачено', `wdok:${id}`), btn('❌ Отклонить', `wdno:${id}`)]]);
+  for (const m of [head, copy, actions]) db.supportMap[m.message_id] = msg.chat.id;
+  request.adminMessageId = actions.message_id;
+  save();
+  return send(msg.chat.id, `✅ Заявка №${id} на <b>${rub(amount)}</b> передана продавцу. После перевода бот пришлёт уведомление.`,
+    [[btn('👤 Личный кабинет', 'profile')]]);
+}
+
+async function settleWithdrawal(id, paid) {
+  const request = db.withdrawals[id];
+  if (!request || request.status !== 'pending') return null;
+  const user = db.users[request.userId];
+  if (!user) return null;
+  user.withdrawalPending = Math.max(0, (user.withdrawalPending ?? 0) - request.amount);
+  request.status = paid ? 'paid' : 'rejected';
+  request.closedAt = new Date().toISOString();
+  if (paid) user.withdrawn = (user.withdrawn ?? 0) + request.amount;
+  else user.balance = (user.balance ?? 0) + request.amount;
+  save();
+  await send(request.userId, paid
+    ? `✅ Заявка №${id} выполнена. Продавец отметил выплату <b>${rub(request.amount)}</b> как отправленную.`
+    : `❌ Заявка №${id} отклонена. <b>${rub(request.amount)}</b> возвращены на ваш баланс. Если нужно уточнение — /paysupport.`).catch(() => {});
+  return request;
+}
+
 // ---------------------------------------------------------------- админка
 
 const isAdmin = (id) => db.adminId === id;
@@ -447,6 +560,100 @@ const SETTINGS = {
   cptoken: { label: 'Crypto Pay токен', prompt: 'Пришлите токен приложения из @CryptoBot → Crypto Pay → My Apps.\nС ним бот сам выставляет счёт и видит оплату. <code>-</code> — убрать.' },
   support: { label: 'Контакт поддержки', prompt: 'Ваш контакт для покупателей, например <code>@ваш_ник</code>. <code>-</code> — убрать.' },
 };
+
+const adminUserName = (u) => u.username ? `@${esc(u.username)}` : esc(u.name || 'без имени');
+const paidReferrals = (userId) => Object.values(db.users).filter((u) => u.refBy === userId && db.buyers[u.id]).length;
+
+async function adminUsers(chatId, msgId, page = 0) {
+  const perPage = 8;
+  const users = Object.values(db.users).sort((a, b) =>
+    ((b.balance ?? 0) + (b.withdrawalPending ?? 0)) - ((a.balance ?? 0) + (a.withdrawalPending ?? 0))
+    || String(b.joinedAt ?? '').localeCompare(String(a.joinedAt ?? '')));
+  const pages = Math.max(1, Math.ceil(users.length / perPage));
+  page = Math.max(0, Math.min(Number(page) || 0, pages - 1));
+  const slice = users.slice(page * perPage, (page + 1) * perPage);
+  const lines = ['👥 <b>Пользователи и реферальные балансы</b>', '',
+    `Всего: ${users.length} · страница ${page + 1}/${pages}`];
+  for (const u of slice) {
+    lines.push('', `${adminUserName(u)} · <code>${u.id}</code>`,
+      `Доступно ${rub(u.balance ?? 0)} · в заявке ${rub(u.withdrawalPending ?? 0)} · заработано ${rub(u.earned ?? 0)}`);
+  }
+  const rows = slice.map((u) => [btn(`👤 ${u.username ? '@' + u.username : (u.name || u.id)} · ${rub(u.balance ?? 0)}`, `user:${u.id}`)]);
+  const nav = [];
+  if (page > 0) nav.push(btn('←', `users:${page - 1}`));
+  if (page + 1 < pages) nav.push(btn('→', `users:${page + 1}`));
+  if (nav.length) rows.push(nav);
+  rows.push([btn('💸 Заявки на вывод', 'withdrawals:0')], [btn('← Админка', 'adm:panel')]);
+  return show(chatId, msgId, lines.join('\n'), rows);
+}
+
+async function adminUserDetail(chatId, msgId, userId) {
+  const u = db.users[userId];
+  if (!u) return show(chatId, msgId, 'Пользователь не найден.', [[btn('← Пользователи', 'users:0')]]);
+  const invited = Object.values(db.users).filter((x) => x.refBy === u.id).length;
+  const paid = paidReferrals(u.id);
+  const requests = Object.values(db.withdrawals).filter((w) => w.userId === u.id);
+  return show(chatId, msgId, [
+    `👤 <b>${adminUserName(u)}</b>`,
+    `ID: <code>${u.id}</code>`,
+    '',
+    `💰 Доступно: <b>${rub(u.balance ?? 0)}</b>`,
+    `⏳ В заявках: ${rub(u.withdrawalPending ?? 0)}`,
+    `📈 Заработано всего: ${rub(u.earned ?? 0)}`,
+    `✅ Выплачено: ${rub(u.withdrawn ?? 0)}`,
+    `👥 Приглашено: ${invited} · совершили покупку: ${paid}`,
+    `🧾 Заявок на вывод: ${requests.length}`,
+    `🛒 Сам купил: ${db.buyers[u.id] ? `да, заказ №${db.buyers[u.id]}` : 'нет'}`,
+  ].join('\n'), [[btn('← Пользователи', 'users:0')]]);
+}
+
+async function adminWithdrawals(chatId, msgId, page = 0) {
+  const perPage = 8;
+  const pending = Object.values(db.withdrawals).filter((w) => w.status === 'pending').sort((a, b) => b.id - a.id);
+  const paid = Object.values(db.withdrawals).filter((w) => w.status === 'paid');
+  const pages = Math.max(1, Math.ceil(pending.length / perPage));
+  page = Math.max(0, Math.min(Number(page) || 0, pages - 1));
+  const visible = pending.slice(page * perPage, (page + 1) * perPage);
+  const lines = [
+    '💸 <b>Заявки на вывод</b>',
+    '',
+    `Ожидают: <b>${pending.length}</b> на ${rub(pending.reduce((a, w) => a + w.amount, 0))}`,
+    `Выплачено: ${paid.length} на ${rub(paid.reduce((a, w) => a + w.amount, 0))}`,
+  ];
+  const rows = [];
+  for (const w of visible) {
+    const u = db.users[w.userId] ?? { id: w.userId };
+    lines.push('', `№${w.id} · ${adminUserName(u)} · <b>${rub(w.amount)}</b>`);
+    rows.push([btn(`№${w.id} · ${rub(w.amount)} · ${u.username ? '@' + u.username : u.id}`, `withdrawal:${w.id}`)]);
+  }
+  if (pages > 1) {
+    const nav = [];
+    if (page > 0) nav.push(btn('←', `withdrawals:${page - 1}`));
+    if (page + 1 < pages) nav.push(btn('→', `withdrawals:${page + 1}`));
+    rows.push(nav);
+    lines.push('', `Страница ${page + 1}/${pages}`);
+  }
+  rows.push([btn('← Админка', 'adm:panel')]);
+  return show(chatId, msgId, lines.join('\n'), rows);
+}
+
+async function adminWithdrawalDetail(chatId, msgId, id) {
+  const w = db.withdrawals[id];
+  if (!w) return adminWithdrawals(chatId, msgId);
+  const u = db.users[w.userId] ?? { id: w.userId };
+  const status = { pending: 'ожидает', paid: 'выплачено', rejected: 'отклонено' }[w.status] ?? w.status;
+  const rows = w.status === 'pending'
+    ? [[btn('✅ Выплачено', `wdok:${id}`), btn('❌ Отклонить', `wdno:${id}`)], [btn('← Все заявки', 'withdrawals:0')]]
+    : [[btn('← Все заявки', 'withdrawals:0')]];
+  return show(chatId, msgId, [
+    `💸 <b>Заявка №${id}</b>`,
+    `Пользователь: ${adminUserName(u)} · <code>${u.id}</code>`,
+    `Сумма: <b>${rub(w.amount)}</b>`,
+    `Статус: ${status}`,
+    '',
+    'Реквизиты были пересланы отдельным сообщением при создании заявки.',
+  ].join('\n'), rows);
+}
 
 async function adminPanel(chatId, msgId) {
   const { rate, source } = await usdtRate();
@@ -471,6 +678,7 @@ async function adminPanel(chatId, msgId) {
     [btn('💵 Курс USDT', 'adm:usdt'), btn('🎁 Реф. %', 'adm:ref')],
     [btn('💳 Карта', 'adm:card'), btn('🪙 Кошелёк', 'adm:wallet')],
     [btn('🔑 Crypto Pay', 'adm:cptoken'), btn('☎ Поддержка', 'adm:support')],
+    [btn('👥 Пользователи', 'users:0'), btn('💸 Выводы', 'withdrawals:0')],
     [btn('📦 Загрузить установщик', 'adm:file'), btn('📊 Статистика', 'adm:stats')],
   ]);
 }
@@ -536,6 +744,7 @@ async function stats(chatId, msgId) {
   const paid = Object.values(db.orders).filter((o) => o.status === 'paid');
   const by = (m) => paid.filter((o) => o.method === m);
   const users = Object.values(db.users);
+  const withdrawals = Object.values(db.withdrawals);
   return show(chatId, msgId, [
     '📊 <b>Статистика</b>',
     '',
@@ -547,6 +756,9 @@ async function stats(chatId, msgId) {
     '',
     `Пользователей: ${users.length} · пришли по ссылкам: ${users.filter((u) => u.refBy).length}`,
     `Начислено рефералам: ${rub(users.reduce((a, u) => a + (u.earned ?? 0), 0))}`,
+    `Доступно к выводу: ${rub(users.reduce((a, u) => a + (u.balance ?? 0), 0))}`,
+    `Заявок ожидает: ${withdrawals.filter((w) => w.status === 'pending').length} на ${rub(withdrawals.filter((w) => w.status === 'pending').reduce((a, w) => a + w.amount, 0))}`,
+    `Выплачено рефералам: ${rub(withdrawals.filter((w) => w.status === 'paid').reduce((a, w) => a + w.amount, 0))}`,
   ].join('\n'), [[btn('← Админка', 'adm:panel')]]);
 }
 
@@ -611,6 +823,7 @@ async function onMessage(msg) {
       const order = db.orders[w.orderId];
       if (order && order.status === 'pending') return forwardProof(msg, order);
     }
+    if (w.kind === 'withdraw') return forwardWithdrawal(msg);
     if (w.kind === 'support') {
       waiting.delete(chatId);
       return forwardSupport(msg);
@@ -641,6 +854,8 @@ async function onMessage(msg) {
     case '/ref':
     case '/invite':
       return invite(chatId, null, u);
+    case '/withdraw':
+      return withdrawScreen(chatId, null, u);
     case '/paysupport':
     case '/support':
     case '/help':
@@ -661,6 +876,10 @@ async function onMessage(msg) {
     switch (cmd) {
       case '/stats':
         return stats(chatId);
+      case '/users':
+        return adminUsers(chatId);
+      case '/withdrawals':
+        return adminWithdrawals(chatId);
       case '/setfile':
         return platformScreen(chatId, null, 'upload');
       case '/resend':
@@ -698,8 +917,11 @@ async function onCallback(q) {
       if (msgId) api('deleteMessage', { chat_id: chatId, message_id: msgId }).catch(() => {});
       return welcome(chatId, u);
     case 'pay': return payScreen(chatId, msgId, u);
-    case 'profile': return profile(chatId, msgId, u);
+    case 'profile':
+      waiting.delete(chatId);
+      return profile(chatId, msgId, u);
     case 'invite': return invite(chatId, msgId, u);
+    case 'withdraw': return withdrawScreen(chatId, msgId, u);
     case 'help': return askSupport(chatId);
     case 'download': return db.buyers[u.id] ? platformScreen(chatId, msgId, 'get') : payScreen(chatId, msgId, u);
     case 'platforms': return platformScreen(chatId, msgId);
@@ -730,6 +952,22 @@ async function onCallback(q) {
     for (const id of list) if (await sendProduct(id)) sent++;
     return show(chatId, msgId, `✓ Отправлено: ${sent}. Ожидают файла: ${list.length - sent}.`, []);
 
+  }
+
+  if (isAdmin(u.id)) {
+    if (action === 'users') return adminUsers(chatId, msgId, arg);
+    if (action === 'user') return adminUserDetail(chatId, msgId, Number(arg));
+    if (action === 'withdrawals') return adminWithdrawals(chatId, msgId, arg);
+    if (action === 'withdrawal') return adminWithdrawalDetail(chatId, msgId, arg);
+    if (action === 'wdok' || action === 'wdno') {
+      const request = await settleWithdrawal(arg, action === 'wdok');
+      if (!request) return show(chatId, msgId, 'Заявка уже обработана или не найдена.', [[btn('← Все заявки', 'withdrawals:0')]]);
+      return show(chatId, msgId,
+        action === 'wdok'
+          ? `✅ Заявка №${arg}: выплата ${rub(request.amount)} отмечена как отправленная.`
+          : `❌ Заявка №${arg} отклонена, сумма ${rub(request.amount)} возвращена пользователю.`,
+        [[btn('← Все заявки', 'withdrawals:0')]]);
+    }
   }
 
   if (action === 'adm' && isAdmin(u.id)) {
@@ -804,12 +1042,18 @@ async function setCommands() {
     { command: 'pay', description: 'Купить' },
     { command: 'profile', description: 'Личный кабинет и бонусы' },
     { command: 'invite', description: 'Пригласить друга' },
+    { command: 'withdraw', description: 'Вывести реферальные средства' },
     { command: 'paysupport', description: 'Помощь с оплатой' },
     { command: 'terms', description: 'Условия' },
   ];
   await api('setMyCommands', { commands: base });
   if (db.adminId) {
-    await api('setMyCommands', { commands: [...base, { command: 'admin', description: 'Админка' }, { command: 'stats', description: 'Статистика' }], scope: { type: 'chat', chat_id: db.adminId } }).catch(() => {});
+    await api('setMyCommands', { commands: [...base,
+      { command: 'admin', description: 'Админка' },
+      { command: 'stats', description: 'Статистика' },
+      { command: 'users', description: 'Пользователи и балансы' },
+      { command: 'withdrawals', description: 'Заявки на вывод' },
+    ], scope: { type: 'chat', chat_id: db.adminId } }).catch(() => {});
   }
 }
 
