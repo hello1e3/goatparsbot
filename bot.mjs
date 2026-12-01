@@ -6,7 +6,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from '
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { PLATFORMS, validPlatform, migrateFiles, availableFile } from './platforms.mjs';
+import { PLATFORMS, validPlatform, migrateFiles, availableFile, isMacPlatform } from './platforms.mjs';
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -116,6 +116,15 @@ const rub = (n) => `${Math.round(n).toLocaleString('ru-RU')} ₽`;
 const who = (u) => (u.username ? `@${u.username}` : esc([u.first_name, u.last_name].filter(Boolean).join(' ') || 'без имени')) + ` (id ${u.id})`;
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const btn = (text, data) => ({ text, callback_data: data });
+
+const MAPS_HELP = '🗺 <b>Если появилась ошибка OSM</b>\nOSM — это OpenStreetMap. В настройках GOAT Parser можно подключить API других карт, например Яндекс Карт или 2ГИС.';
+const MAC_SIGN_HELP = `🍎 <b>Установка на Mac</b>
+После переноса GOAT Parser в «Программы» откройте Terminal и по очереди выполните:
+
+<code>xattr -cr "/Applications/GOAT Parser.app"</code>
+<code>codesign --force --deep --sign - "/Applications/GOAT Parser.app"</code>
+
+После этого запустите приложение.`;
 
 /** Экран по нажатию кнопки: правим то же сообщение, а если нельзя (счёт, фото) — шлём новое. */
 async function show(chatId, msgId, text, rows) {
@@ -254,6 +263,7 @@ async function platformScreen(chatId, msgId, mode = 'select') {
 
 async function sendProduct(chatId, platform = db.pendingPlatforms[chatId] || db.users[chatId]?.platform || 'windows') {
   if (!db.buyers[chatId]) return false;
+  if (!validPlatform(platform)) platform = 'windows';
   const file = availableFile(db, platform);
   if (file?.fileId) {
     await api('sendDocument', { chat_id: chatId, document: file.fileId, caption: `${PRODUCT} — ${PLATFORMS[platform].label}. ${PLATFORMS[platform].hint}` });
@@ -268,6 +278,8 @@ async function sendProduct(chatId, platform = db.pendingPlatforms[chatId] || db.
       [[btn('📦 Загрузить установщик', 'upload:' + platform)], [btn('📤 Отправить покупателю', 'resend:' + chatId)]]).catch(() => {});
     return false;
   }
+  if (isMacPlatform(platform)) await send(chatId, MAC_SIGN_HELP);
+  await send(chatId, MAPS_HELP);
   db.pendingDelivery = db.pendingDelivery.filter((id) => id !== chatId);
   delete db.pendingPlatforms[chatId];
   save();
@@ -861,7 +873,7 @@ async function onMessage(msg) {
     case '/help':
       return askSupport(chatId);
     case '/terms':
-      return send(chatId, `После оплаты вы получаете установщик ${esc(PRODUCT)} для выбранной платформы — в этом чате. Покупка разовая, без подписки. Если файл не пришёл или не запускается — /paysupport.`);
+      return send(chatId, `После оплаты вы получаете установщик ${esc(PRODUCT)} для выбранной платформы — в этом чате. Покупка разовая, без подписки. Версии для macOS требуют самостоятельной подписи — инструкция приходит вместе с DMG. Если файл не пришёл или не запускается — /paysupport.`);
     case '/admin':
       if (!db.adminId && ADMIN_CODE && args[0] === ADMIN_CODE) {
         db.adminId = u.id;

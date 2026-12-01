@@ -1,8 +1,10 @@
 export const PLATFORMS = {
   windows: { label: 'Windows', extension: '.exe', hint: 'Запустите установщик и следуйте подсказкам.' },
-  mac_arm64: { label: 'macOS — Apple Silicon (M1 и новее)', extension: '.dmg', hint: 'Откройте DMG и перетащите GOAT Parser в «Программы».' },
-  mac_x64: { label: 'macOS — Intel', extension: '.dmg', hint: 'Откройте DMG и перетащите GOAT Parser в «Программы».' },
+  mac_arm64: { label: 'macOS — Apple Silicon (M1 и новее)', extension: '.dmg', hint: 'Откройте DMG, перенесите GOAT Parser в «Программы» и выполните подпись по инструкции ниже.' },
+  mac_x64: { label: 'macOS — Intel', extension: '.dmg', hint: 'Откройте DMG, перенесите GOAT Parser в «Программы» и выполните подпись по инструкции ниже.' },
 };
+
+export const isMacPlatform = (key) => key === 'mac_arm64' || key === 'mac_x64';
 export const validPlatform = (key) => Object.hasOwn(PLATFORMS, key);
 export function migrateFiles(db, env = {}) {
   db.files ??= {};
